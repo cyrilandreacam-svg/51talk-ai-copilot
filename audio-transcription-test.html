@@ -1,0 +1,276 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>51Talk Audio Recording Test</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #101827;
+      color: white;
+      padding: 24px;
+      max-width: 700px;
+      margin: auto;
+    }
+    .panel {
+      background: #1d293b;
+      padding: 18px;
+      border-radius: 12px;
+      margin: 16px 0;
+    }
+    button {
+      padding: 12px 18px;
+      margin: 6px 4px 6px 0;
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    #start { background: #38bdf8; }
+    #record { background: #4ade80; }
+    #stop { background: #f87171; }
+    audio { width: 100%; margin-top: 10px; }
+    a { color: #7dd3fc; display: inline-block; margin-top: 10px; }
+    .muted { color: #cbd5e1; font-size: 14px; }
+    #status { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>51Talk Audio Recording Test</h1>
+  <p class="muted">This test records your microphone and shared classroom-tab audio separately. Recordings stay in your browser unless you choose to download them.</p>
+
+  <div class="panel">
+    <h2>1. Connect audio sources</h2>
+    <button id="start">Connect microphone and classroom tab</button>
+    <p id="connection">Not connected.</p>
+    <p class="muted">When Edge asks what to share, select your 51Talk classroom tab and enable tab audio sharing.</p>
+  </div>
+
+  <div class="panel">
+    <h2>2. Record a 10-second test</h2>
+    <button id="record" disabled>Record both for 10 seconds</button>
+    <p id="status">Waiting for audio sources.</p>
+  </div>
+
+  <div class="panel">
+    <h2>3. Teacher microphone recording</h2>
+    <audio id="micPlayback" controls></audio>
+    <p id="micDownload"></p>
+  </div>
+
+  <div class="panel">
+    <h2>4. Classroom-tab audio recording</h2>
+    <audio id="tabPlayback" controls></audio>
+    <p id="tabDownload"></p>
+  </div>
+
+  <div class="panel">
+    <h2>5. Disconnect</h2>
+    <button id="stop">Stop and disconnect</button>
+    <p class="muted">This ends the microphone and screen-sharing capture.</p>
+  </div>
+
+<script>
+let micStream = null;
+let screenStream = null;
+let micRecorder = null;
+let tabRecorder = null;
+let micChunks = [];
+let tabChunks = [];
+let micUrl = null;
+let tabUrl = null;
+let recordingTimer = null;
+let isRecording = false;
+
+const connection = document.getElementById("connection");
+const statusText = document.getElementById("status");
+const recordButton = document.getElementById("record");
+
+function setStatus(message) {
+  statusText.textContent = message;
+}
+
+function audioOnly(stream) {
+  return new MediaStream(stream.getAudioTracks());
+}
+
+function recorderType() {
+  if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+    return "audio/webm;codecs=opus";
+  }
+  if (MediaRecorder.isTypeSupported("audio/webm")) {
+    return "audio/webm";
+  }
+  return "";
+}
+
+function makeRecorder(stream, chunks, playbackId, downloadId, filename) {
+  const type = recorderType();
+  const options = type ? { mimeType: type } : {};
+  const recorder = new MediaRecorder(audioOnly(stream), options);
+
+  recorder.ondataavailable = event => {
+    if (event.data && event.data.size > 0) chunks.push(event.data);
+  };
+
+  recorder.onstop = () => {
+    if (!chunks.length) {
+      setStatus("No audio data was captured for " + filename + ".");
+      return;
+    }
+
+    const blob = new Blob(chunks, {
+      type: recorder.mimeType || "audio/webm"
+    });
+
+    const url = URL.createObjectURL(blob);
+    const playback = document.getElementById(playbackId);
+    const download = document.getElementById(downloadId);
+
+    playback.src = url;
+    download.replaceChildren();
+
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.textContent = "Download " + filename;
+    download.appendChild(link);
+  };
+
+  return recorder;
+}
+
+document.getElementById("start").addEventListener("click", async () => {
+  if (!navigator.mediaDevices?.getUserMedia ||
+      !navigator.mediaDevices?.getDisplayMedia) {
+    connection.textContent = "This browser does not support the required audio capture features.";
+    return;
+  }
+
+  try {
+    connection.textContent = "Requesting microphone and tab-sharing permissions...";
+
+    // Request tab sharing directly from this button click.
+    const screenPromise = navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: true
+    });
+
+    const micPromise = navigator.mediaDevices.getUserMedia({
+      audio: true
+    });
+
+    const results = await Promise.allSettled([screenPromise, micPromise]);
+
+    if (results[0].status === "fulfilled") {
+      screenStream = results[0].value;
+    }
+    if (results[1].status === "fulfilled") {
+      micStream = results[1].value;
+    }
+
+    if (!screenStream || !screenStream.getAudioTracks().length) {
+      connection.textContent =
+        "No shared-tab audio track detected. Please reconnect and enable tab audio sharing.";
+      if (screenStream) screenStream.getTracks().forEach(t => t.stop());
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      screenStream = null;
+      micStream = null;
+      return;
+    }
+
+    if (!micStream || !micStream.getAudioTracks().length) {
+      connection.textContent = "Microphone audio was not detected. Please reconnect.";
+      screenStream.getTracks().forEach(t => t.stop());
+      micStream?.getTracks().forEach(t => t.stop());
+      screenStream = null;
+      micStream = null;
+      return;
+    }
+
+    connection.textContent =
+      "Connected! Microphone tracks: " + micStream.getAudioTracks().length +
+      " | Classroom-tab audio tracks: " + screenStream.getAudioTracks().length;
+
+    screenStream.getVideoTracks().forEach(track => {
+      track.addEventListener("ended", disconnect);
+    });
+
+    recordButton.disabled = false;
+    setStatus("Ready. Use a short test with your own voice and non-sensitive sample audio.");
+  } catch (error) {
+    connection.textContent = "Connection failed: " + error.message;
+  }
+});
+
+recordButton.addEventListener("click", () => {
+  if (!micStream || !screenStream || isRecording) return;
+
+  try {
+    micChunks = [];
+    tabChunks = [];
+
+    if (micUrl) URL.revokeObjectURL(micUrl);
+    if (tabUrl) URL.revokeObjectURL(tabUrl);
+    micUrl = null;
+    tabUrl = null;
+
+    document.getElementById("micPlayback").removeAttribute("src");
+    document.getElementById("tabPlayback").removeAttribute("src");
+    document.getElementById("micDownload").replaceChildren();
+    document.getElementById("tabDownload").replaceChildren();
+
+    micRecorder = makeRecorder(
+      micStream, micChunks, "micPlayback", "micDownload",
+      "teacher-microphone-test.webm"
+    );
+
+    tabRecorder = makeRecorder(
+      screenStream, tabChunks, "tabPlayback", "tabDownload",
+      "classroom-tab-audio-test.webm"
+    );
+
+    micRecorder.start();
+    tabRecorder.start();
+    isRecording = true;
+    recordButton.disabled = true;
+
+    setStatus("Recording both audio sources for 10 seconds...");
+
+    recordingTimer = setTimeout(() => {
+      if (micRecorder?.state === "recording") micRecorder.stop();
+      if (tabRecorder?.state === "recording") tabRecorder.stop();
+      isRecording = false;
+      recordButton.disabled = false;
+      setStatus("Finished! Play each recording below and check that they contain the expected audio.");
+    }, 10000);
+  } catch (error) {
+    isRecording = false;
+    recordButton.disabled = false;
+    setStatus("Recording error: " + error.message);
+  }
+});
+
+function disconnect() {
+  clearTimeout(recordingTimer);
+
+  if (micRecorder?.state === "recording") micRecorder.stop();
+  if (tabRecorder?.state === "recording") tabRecorder.stop();
+
+  if (micStream) micStream.getTracks().forEach(track => track.stop());
+  if (screenStream) screenStream.getTracks().forEach(track => track.stop());
+
+  micStream = null;
+  screenStream = null;
+  isRecording = false;
+  recordButton.disabled = true;
+  connection.textContent = "Disconnected.";
+  setStatus("Audio sources disconnected.");
+}
+
+document.getElementById("stop").addEventListener("click", disconnect);
+</script>
+</body>
+</html>
