@@ -28,48 +28,71 @@
       cursor: pointer;
       font-weight: bold;
     }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
     #start { background: #38bdf8; }
     #record { background: #4ade80; }
     #stop { background: #f87171; }
     audio { width: 100%; margin-top: 10px; }
     a { color: #7dd3fc; display: inline-block; margin-top: 10px; }
     .muted { color: #cbd5e1; font-size: 14px; }
-    #status { white-space: pre-wrap; }
+    #status, #connection, #transferStatus {
+      white-space: pre-wrap;
+    }
   </style>
 </head>
 <body>
   <h1>51Talk Audio Recording Test</h1>
-  <p class="muted">This test records your microphone and shared classroom-tab audio separately. Recordings stay in your browser unless you choose to download them.</p>
+  <p class="muted">
+    This page records your microphone and shared classroom-tab audio
+    separately, then sends the recordings to your Copilot page.
+  </p>
 
   <div class="panel">
-    <h2>1. Connect audio sources</h2>
+    <h2>1. Copilot connection</h2>
+    <p id="copilotStatus">Checking for your Copilot page...</p>
+    <p class="muted">
+      Open this page using the Connect Audio button inside your Copilot.
+    </p>
+  </div>
+
+  <div class="panel">
+    <h2>2. Connect audio sources</h2>
     <button id="start">Connect microphone and classroom tab</button>
     <p id="connection">Not connected.</p>
-    <p class="muted">When Edge asks what to share, select your 51Talk classroom tab and enable tab audio sharing.</p>
+    <p class="muted">
+      When Edge asks what to share, select your 51Talk classroom tab
+      and enable tab audio sharing.
+    </p>
   </div>
 
   <div class="panel">
-    <h2>2. Record a 10-second test</h2>
+    <h2>3. Record a 10-second test</h2>
     <button id="record" disabled>Record both for 10 seconds</button>
     <p id="status">Waiting for audio sources.</p>
+    <p id="transferStatus">No recordings sent yet.</p>
   </div>
 
   <div class="panel">
-    <h2>3. Teacher microphone recording</h2>
+    <h2>4. Teacher microphone recording</h2>
     <audio id="micPlayback" controls></audio>
     <p id="micDownload"></p>
   </div>
 
   <div class="panel">
-    <h2>4. Classroom-tab audio recording</h2>
+    <h2>5. Classroom-tab audio recording</h2>
     <audio id="tabPlayback" controls></audio>
     <p id="tabDownload"></p>
   </div>
 
   <div class="panel">
-    <h2>5. Disconnect</h2>
+    <h2>6. Disconnect</h2>
     <button id="stop">Stop and disconnect</button>
-    <p class="muted">This ends the microphone and screen-sharing capture.</p>
+    <p class="muted">
+      This ends the microphone and screen-sharing capture.
+    </p>
   </div>
 
 <script>
@@ -86,10 +109,72 @@ let isRecording = false;
 
 const connection = document.getElementById("connection");
 const statusText = document.getElementById("status");
+const transferStatus = document.getElementById("transferStatus");
 const recordButton = document.getElementById("record");
+const copilotStatus = document.getElementById("copilotStatus");
+
+const COPILOT_ORIGIN = "https://script.google.com";
 
 function setStatus(message) {
   statusText.textContent = message;
+}
+
+// Tell the Copilot page that this audio page is ready.
+if (window.opener && !window.opener.closed) {
+  copilotStatus.textContent = "Copilot window detected. Waiting for audio...";
+  window.opener.postMessage(
+    { type: "51TALK_AUDIO_PAGE_READY" },
+    COPILOT_ORIGIN
+  );
+} else {
+  copilotStatus.textContent =
+    "No Copilot window detected. Open this page from the Copilot Connect Audio button.";
+}
+
+// Convert a recording into base64 and send it to the Copilot page.
+function sendAudioToCopilot(blob, source) {
+  return new Promise((resolve, reject) => {
+    if (!window.opener || window.opener.closed) {
+      reject(new Error("The Copilot window is not available."));
+      return;
+    }
+
+    if (blob.size > 3500000) {
+      reject(new Error("Recording is too large to send."));
+      return;
+    }
+
+    const reader = new FileReader();
+
+    reader.onloadend = () => {
+      try {
+        const dataUrl = reader.result;
+        const audioBase64 = dataUrl.split(",")[1];
+
+        if (!audioBase64) {
+          reject(new Error("Could not convert the recording."));
+          return;
+        }
+
+        window.opener.postMessage({
+          type: "51TALK_AUDIO_RECORDING",
+          source: source,
+          mimeType: blob.type || "audio/webm",
+          audioBase64: audioBase64
+        }, COPILOT_ORIGIN);
+
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    };
+
+    reader.onerror = () => {
+      reject(new Error("Could not read the recording."));
+    };
+
+    reader.readAsDataURL(blob);
+  });
 }
 
 function audioOnly(stream) {
@@ -106,16 +191,18 @@ function recorderType() {
   return "";
 }
 
-function makeRecorder(stream, chunks, playbackId, downloadId, filename) {
+function makeRecorder(stream, chunks, playbackId, downloadId, filename, source) {
   const type = recorderType();
   const options = type ? { mimeType: type } : {};
   const recorder = new MediaRecorder(audioOnly(stream), options);
 
   recorder.ondataavailable = event => {
-    if (event.data && event.data.size > 0) chunks.push(event.data);
+    if (event.data && event.data.size > 0) {
+      chunks.push(event.data);
+    }
   };
 
-  recorder.onstop = () => {
+  recorder.onstop = async () => {
     if (!chunks.length) {
       setStatus("No audio data was captured for " + filename + ".");
       return;
@@ -137,6 +224,18 @@ function makeRecorder(stream, chunks, playbackId, downloadId, filename) {
     link.download = filename;
     link.textContent = "Download " + filename;
     download.appendChild(link);
+
+    transferStatus.textContent =
+      "Sending " + source + " recording to Copilot...";
+
+    try {
+      await sendAudioToCopilot(blob, source);
+      transferStatus.textContent =
+        source + " recording sent to Copilot.";
+    } catch (error) {
+      transferStatus.textContent =
+        "Could not send " + source + " recording: " + error.message;
+    }
   };
 
   return recorder;
@@ -145,14 +244,15 @@ function makeRecorder(stream, chunks, playbackId, downloadId, filename) {
 document.getElementById("start").addEventListener("click", async () => {
   if (!navigator.mediaDevices?.getUserMedia ||
       !navigator.mediaDevices?.getDisplayMedia) {
-    connection.textContent = "This browser does not support the required audio capture features.";
+    connection.textContent =
+      "This browser does not support the required audio capture features.";
     return;
   }
 
   try {
-    connection.textContent = "Requesting microphone and tab-sharing permissions...";
+    connection.textContent =
+      "Requesting microphone and tab-sharing permissions...";
 
-    // Request tab sharing directly from this button click.
     const screenPromise = navigator.mediaDevices.getDisplayMedia({
       video: true,
       audio: true
@@ -162,44 +262,59 @@ document.getElementById("start").addEventListener("click", async () => {
       audio: true
     });
 
-    const results = await Promise.allSettled([screenPromise, micPromise]);
+    const results = await Promise.allSettled([
+      screenPromise,
+      micPromise
+    ]);
 
     if (results[0].status === "fulfilled") {
       screenStream = results[0].value;
     }
+
     if (results[1].status === "fulfilled") {
       micStream = results[1].value;
     }
 
     if (!screenStream || !screenStream.getAudioTracks().length) {
       connection.textContent =
-        "No shared-tab audio track detected. Please reconnect and enable tab audio sharing.";
-      if (screenStream) screenStream.getTracks().forEach(t => t.stop());
-      if (micStream) micStream.getTracks().forEach(t => t.stop());
+        "No shared-tab audio track detected. Reconnect and enable tab audio sharing.";
+
+      if (screenStream) {
+        screenStream.getTracks().forEach(t => t.stop());
+      }
+      if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+      }
+
       screenStream = null;
       micStream = null;
       return;
     }
 
     if (!micStream || !micStream.getAudioTracks().length) {
-      connection.textContent = "Microphone audio was not detected. Please reconnect.";
+      connection.textContent =
+        "Microphone audio was not detected. Please reconnect.";
+
       screenStream.getTracks().forEach(t => t.stop());
       micStream?.getTracks().forEach(t => t.stop());
+
       screenStream = null;
       micStream = null;
       return;
     }
 
     connection.textContent =
-      "Connected! Microphone tracks: " + micStream.getAudioTracks().length +
-      " | Classroom-tab audio tracks: " + screenStream.getAudioTracks().length;
+      "Connected! Microphone tracks: " +
+      micStream.getAudioTracks().length +
+      " | Classroom-tab audio tracks: " +
+      screenStream.getAudioTracks().length;
 
     screenStream.getVideoTracks().forEach(track => {
       track.addEventListener("ended", disconnect);
     });
 
     recordButton.disabled = false;
-    setStatus("Ready. Use a short test with your own voice and non-sensitive sample audio.");
+    setStatus("Ready to record.");
   } catch (error) {
     connection.textContent = "Connection failed: " + error.message;
   }
@@ -214,6 +329,7 @@ recordButton.addEventListener("click", () => {
 
     if (micUrl) URL.revokeObjectURL(micUrl);
     if (tabUrl) URL.revokeObjectURL(tabUrl);
+
     micUrl = null;
     tabUrl = null;
 
@@ -223,29 +339,44 @@ recordButton.addEventListener("click", () => {
     document.getElementById("tabDownload").replaceChildren();
 
     micRecorder = makeRecorder(
-      micStream, micChunks, "micPlayback", "micDownload",
-      "teacher-microphone-test.webm"
+      micStream,
+      micChunks,
+      "micPlayback",
+      "micDownload",
+      "teacher-microphone-test.webm",
+      "microphone"
     );
 
     tabRecorder = makeRecorder(
-      screenStream, tabChunks, "tabPlayback", "tabDownload",
-      "classroom-tab-audio-test.webm"
+      screenStream,
+      tabChunks,
+      "tabPlayback",
+      "tabDownload",
+      "classroom-tab-audio-test.webm",
+      "classroom"
     );
 
     micRecorder.start();
     tabRecorder.start();
+
     isRecording = true;
     recordButton.disabled = true;
+    transferStatus.textContent = "Waiting for recordings to finish...";
 
     setStatus("Recording both audio sources for 10 seconds...");
 
     recordingTimer = setTimeout(() => {
       if (micRecorder?.state === "recording") micRecorder.stop();
       if (tabRecorder?.state === "recording") tabRecorder.stop();
+
       isRecording = false;
       recordButton.disabled = false;
-      setStatus("Finished! Play each recording below and check that they contain the expected audio.");
+
+      setStatus(
+        "Recording finished. Sending both recordings to Copilot..."
+      );
     }, 10000);
+
   } catch (error) {
     isRecording = false;
     recordButton.disabled = false;
@@ -259,13 +390,19 @@ function disconnect() {
   if (micRecorder?.state === "recording") micRecorder.stop();
   if (tabRecorder?.state === "recording") tabRecorder.stop();
 
-  if (micStream) micStream.getTracks().forEach(track => track.stop());
-  if (screenStream) screenStream.getTracks().forEach(track => track.stop());
+  if (micStream) {
+    micStream.getTracks().forEach(track => track.stop());
+  }
+
+  if (screenStream) {
+    screenStream.getTracks().forEach(track => track.stop());
+  }
 
   micStream = null;
   screenStream = null;
   isRecording = false;
   recordButton.disabled = true;
+
   connection.textContent = "Disconnected.";
   setStatus("Audio sources disconnected.");
 }
