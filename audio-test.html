@@ -1,0 +1,279 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>51Talk AI Copilot - Audio Test</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background: #f4f6fa;
+      color: #222;
+      max-width: 650px;
+      margin: 40px auto;
+      padding: 20px;
+    }
+    .panel {
+      background: white;
+      padding: 24px;
+      border-radius: 14px;
+      box-shadow: 0 3px 15px #0001;
+    }
+    button {
+      padding: 13px 18px;
+      border: 0;
+      border-radius: 8px;
+      background: #1769e0;
+      color: white;
+      font-size: 15px;
+      cursor: pointer;
+      margin: 5px 5px 5px 0;
+    }
+    button:disabled {
+      opacity: .5;
+      cursor: not-allowed;
+    }
+    .stop { background: #c0392b; }
+    .status {
+      background: #f0f3f8;
+      padding: 13px;
+      border-radius: 8px;
+      margin: 12px 0;
+    }
+    .meter {
+      height: 12px;
+      background: #e3e7ed;
+      border-radius: 10px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar {
+      height: 100%;
+      width: 0%;
+      background: #19a36b;
+      transition: width .08s;
+    }
+    small { color: #555; }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h1>51Talk AI Teaching Copilot</h1>
+    <p>Microphone and classroom audio diagnostic</p>
+
+    <p>
+      This page tests audio access only. It does not record or
+      save classroom conversations.
+    </p>
+
+    <button id="start">Start Audio Test</button>
+    <button id="stop" class="stop" disabled>Stop Test</button>
+
+    <div class="status">
+      <strong>Microphone:</strong>
+      <div id="micStatus">Not started</div>
+      <div class="meter"><div id="micBar" class="bar"></div></div>
+    </div>
+
+    <div class="status">
+      <strong>Shared screen or tab audio:</strong>
+      <div id="screenStatus">Not started</div>
+      <div class="meter"><div id="screenBar" class="bar"></div></div>
+    </div>
+
+    <div class="status">
+      <strong>Audio tracks detected:</strong>
+      <div id="trackStatus">None yet</div>
+    </div>
+
+    <p><small>
+      When prompted, select your 51Talk classroom tab or window.
+      If Edge offers an audio-sharing option, enable it.
+      You may need to choose a source that actually plays audio.
+    </small></p>
+
+    <p id="message">Waiting for your permission.</p>
+  </div>
+
+<script>
+let micStream = null;
+let screenStream = null;
+let audioContext = null;
+let animationId = null;
+let micSource = null;
+let screenSource = null;
+
+const startButton = document.getElementById("start");
+const stopButton = document.getElementById("stop");
+
+function setStatus(id, message) {
+  document.getElementById(id).textContent = message;
+}
+
+function makeMeter(stream, barId) {
+  const audioTracks = stream.getAudioTracks();
+
+  if (!audioTracks.length) {
+    setStatus(
+      barId === "micBar" ? "micStatus" : "screenStatus",
+      "No audio track detected"
+    );
+    return null;
+  }
+
+  const source = audioContext.createMediaStreamSource(
+    new MediaStream(audioTracks)
+  );
+
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 512;
+  source.connect(analyser);
+
+  const data = new Uint8Array(analyser.frequencyBinCount);
+
+  function update() {
+    analyser.getByteTimeDomainData(data);
+
+    let sum = 0;
+    for (const value of data) {
+      const normalized = (value - 128) / 128;
+      sum += normalized * normalized;
+    }
+
+    const volume = Math.sqrt(sum / data.length);
+    const percent = Math.min(100, volume * 350);
+
+    document.getElementById(barId).style.width =
+      percent + "%";
+
+    animationId = requestAnimationFrame(update);
+  }
+
+  update();
+  return source;
+}
+
+async function startTest() {
+  startButton.disabled = true;
+  setStatus("micStatus", "Requesting permission...");
+  setStatus("screenStatus", "Requesting permission...");
+  setStatus("trackStatus", "Checking...");
+  setStatus("message", "Please approve the browser permission prompts.");
+
+  // Important: request screen sharing directly from the button click,
+  // before awaiting anything, so the browser's user gesture is preserved.
+  let screenPromise;
+  try {
+    screenPromise =
+      navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true,
+        systemAudio: "include"
+      });
+  } catch (error) {
+    screenPromise = Promise.reject(error);
+  }
+
+  let micPromise;
+  try {
+    micPromise =
+      navigator.mediaDevices.getUserMedia({
+        audio: true
+      });
+  } catch (error) {
+    micPromise = Promise.reject(error);
+  }
+
+  const [screenResult, micResult] = await Promise.allSettled([
+    screenPromise,
+    micPromise
+  ]);
+
+  if (screenResult.status === "fulfilled") {
+    screenStream = screenResult.value;
+    setStatus(
+      "screenStatus",
+      screenStream.getAudioTracks().length
+        ? "Audio track detected"
+        : "Sharing started, but no audio track was provided"
+    );
+
+    screenStream.getVideoTracks()[0].addEventListener(
+      "ended", stopTest
+    );
+  } else {
+    setStatus("screenStatus", "Could not share: " + screenResult.reason.message);
+  }
+
+  if (micResult.status === "fulfilled") {
+    micStream = micResult.value;
+    setStatus("micStatus", "Microphone permission granted");
+  } else {
+    setStatus("micStatus", "Could not access: " + micResult.reason.message);
+  }
+
+  if (micStream || screenStream) {
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+
+    if (micStream) {
+      micSource = makeMeter(micStream, "micBar");
+    }
+
+    if (screenStream) {
+      screenSource = makeMeter(screenStream, "screenBar");
+    }
+
+    stopButton.disabled = false;
+  }
+
+  const micCount = micStream ? micStream.getAudioTracks().length : 0;
+  const screenCount = screenStream ? screenStream.getAudioTracks().length : 0;
+
+  setStatus(
+    "trackStatus",
+    "Microphone: " + micCount + " | Shared audio: " + screenCount
+  );
+
+  setStatus(
+    "message",
+    micCount && screenCount
+      ? "Both audio sources detected. Speak and play classroom audio to test the meters."
+      : "Test completed. Check the results above."
+  );
+}
+
+function stopTest() {
+  if (animationId) cancelAnimationFrame(animationId);
+
+  [micStream, screenStream].forEach(stream => {
+    if (stream) stream.getTracks().forEach(track => track.stop());
+  });
+
+  if (audioContext && audioContext.state !== "closed") {
+    audioContext.close();
+  }
+
+  micStream = null;
+  screenStream = null;
+  audioContext = null;
+  micSource = null;
+  screenSource = null;
+
+  document.getElementById("micBar").style.width = "0%";
+  document.getElementById("screenBar").style.width = "0%";
+
+  setStatus("micStatus", "Stopped");
+  setStatus("screenStatus", "Stopped");
+  setStatus("trackStatus", "None");
+  setStatus("message", "Audio test stopped.");
+
+  startButton.disabled = false;
+  stopButton.disabled = true;
+}
+
+startButton.addEventListener("click", startTest);
+stopButton.addEventListener("click", stopTest);
+</script>
+</body>
+</html>
